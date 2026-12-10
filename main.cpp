@@ -2,6 +2,11 @@
 #include "memory.h"
 
 #include <iostream>
+#include <fstream>
+#include <filesystem>
+#include <streambuf>
+#include <ctime>
+#include <iomanip>
 #include <array>
 #include <algorithm>
 #include <memory>
@@ -28,6 +33,73 @@ std::wstring executablePath() {
     return count && count < buffer.size()
         ? std::wstring(buffer.data(), count) : L"";
 }
+
+
+// Tee the application's diagnostic output to an append-only local log.
+class TeeBuffer : public std::streambuf {
+    std::streambuf* console_;
+    std::streambuf* file_;
+protected:
+    int_type overflow(int_type ch) override {
+        if (traits_type::eq_int_type(ch, traits_type::eof()))
+            return traits_type::not_eof(ch);
+        const char value = traits_type::to_char_type(ch);
+        const auto result = console_->sputc(value);
+        file_->sputc(value);
+        return result;
+    }
+    std::streamsize xsputn(const char* data, std::streamsize size) override {
+        const auto result = console_->sputn(data, size);
+        file_->sputn(data, size);
+        return result;
+    }
+    int sync() override {
+        file_->pubsync();
+        return console_->pubsync();
+    }
+public:
+    TeeBuffer(std::streambuf* console, std::streambuf* file)
+        : console_(console), file_(file) {}
+};
+
+class RunLog {
+    std::ofstream file_;
+    TeeBuffer out_;
+    TeeBuffer err_;
+    std::streambuf* originalOut_;
+    std::streambuf* originalErr_;
+    bool enabled_ = false;
+public:
+    explicit RunLog(const std::filesystem::path& path)
+        : file_(path, std::ios::app),
+          out_(std::cout.rdbuf(), file_.rdbuf()),
+          err_(std::cerr.rdbuf(), file_.rdbuf()),
+          originalOut_(std::cout.rdbuf()), originalErr_(std::cerr.rdbuf()) {
+        if (!file_) {
+            std::cerr << "Warning: Could not open diagnostic log.\n";
+            return;
+        }
+        const auto now = std::time(nullptr);
+        std::tm time{};
+        if (localtime_s(&time, &now) == 0)
+            file_ << "\n--- " << std::put_time(&time, "%Y-%m-%d %H:%M:%S") << " ---\n";
+        std::cout.flush();
+        std::cerr.flush();
+        std::cout.rdbuf(&out_);
+        std::cerr.rdbuf(&err_);
+        enabled_ = true;
+    }
+    ~RunLog() {
+        if (enabled_) {
+            std::cout.flush();
+            std::cerr.flush();
+            std::cout.rdbuf(originalOut_);
+            std::cerr.rdbuf(originalErr_);
+        }
+    }
+    RunLog(const RunLog&) = delete;
+    RunLog& operator=(const RunLog&) = delete;
+};
 
 std::wstring startupPath() {
     PWSTR folder = nullptr;
@@ -199,6 +271,10 @@ int runHooks(HookAction action, bool autostart) {
 }
 
 int main(int argc, char* argv[]) {
+    const auto exe = executablePath();
+    const auto logPath = exe.empty() ? std::filesystem::path(L"ShadowPlay_Patcher.log")
+        : std::filesystem::path(exe).parent_path() / L"ShadowPlay_Patcher.log";
+    RunLog runLog(logPath);
     const auto args = parseCommandLineArgs(argc, argv);
     auto has = [&](const char* flag) { return args.find(flag) != args.end(); };
     const bool autostart = isAutostart();
@@ -235,6 +311,7 @@ int main(int argc, char* argv[]) {
         result = runHooks(has("--status") ? HookAction::Status :
             has("--undo") ? HookAction::Undo : HookAction::Apply, autostart);
 
+    std::cout << "Exit code: " << result << std::endl;
     if (wait)
         pressAnyKeyToExit();
     return result;

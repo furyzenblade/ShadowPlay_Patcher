@@ -79,3 +79,20 @@ There is a lot of room for improvement. The below listed things would be nice to
     - doing a basic trampoline hook
 - [x] Add option to copy the executable into the startup folder
 - [x] Consolidate hook inspection, application and restoration in the existing memory module
+
+
+## Docker build
+
+Run `build.bat` from Windows x64 with Docker Desktop running in Linux container
+mode. The script creates a temporary BuildKit builder, cross-compiles with
+MinGW-w64, exports the executable to this directory, and removes its builder
+and temporary output. It leaves existing unrelated Docker images and caches alone.
+The executable is a Windows x64 PE binary, not a Linux binary.
+
+## Diagnostic logging
+
+The program appends its console status and error output to
+`ShadowPlay_Patcher.log` next to the running executable, including startup
+copies. The log records invocations and local operation results, not the
+original return values of NVIDIA's runtime checks. A successful Win32 API
+call does not by itself mean ShadowPlay would stop recording.
