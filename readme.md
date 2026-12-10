@@ -34,6 +34,29 @@ You can add the CLI argument `--no-wait-for-keypress` to the shortcut target to 
 **Alternatively** the same patch is also available as a Windhawk mod instead of a standalone exe: https://windhawk.net/  
 This mod patches the same checks, but Windhawk provides autostart functionality and the ability to unload/update the mod at any time without a driver/system restart.  
 
+## Command line
+
+| Option | Behavior |
+| --- | --- |
+| `--apply` | Apply only missing hooks. This is the default. |
+| `--status` | Inspect the current process without modifying it. |
+| `--undo` | Restore hooks installed by this version. |
+| `--install-startup` | Copy the executable into the current user's Startup folder. |
+| `--remove-startup` | Remove the Startup copy. Does not undo running hooks. |
+| `--no-wait-for-keypress` | Exit without waiting for input. |
+| `--help` | Show command-line options. |
+
+The Startup copy waits up to 60 seconds for the NVIDIA process and exits without
+waiting for input. It runs at login, not as a service. Reinstall the Startup copy
+after upgrading. To stop automatic patching and restore running hooks, remove
+the Startup copy first, then run `--undo`.
+
+Hooks installed by older releases can be recognized, but their original bytes
+were not recorded. Restart ShadowPlay before using undo on those hooks.
+Unknown or incompatible hooks are left untouched. Undo restores the entry point;
+the small stub allocation remains mapped until the NVIDIA process exits, so
+threads already executing the stub do not jump into freed memory.
+
 ## How to compile
 1. Open the solution file in VS
 2. Make sure to have installed:
@@ -48,10 +71,11 @@ This mod patches the same checks, but Windhawk provides autostart functionality 
 ## Todo
 There is a lot of room for improvement. The below listed things would be nice to have
 
-- [ ] Detect if the targetted ShadowPlay process has already been patched
-- [ ] Add option to be able to undo applied patches/ hooks
+- [x] Detect if the targeted ShadowPlay process has already been patched
+- [x] Add option to undo hooks installed by this version
 - [ ] Use a memory editing library to simplify doing things like
     - enumerate processes
     - enumerating a processes loaded modules
     - doing a basic trampoline hook
-- [ ] Add option to copy the executable into the startup folder
+- [x] Add option to copy the executable into the startup folder
+- [x] Consolidate hook inspection, application and restoration in the existing memory module

@@ -2,6 +2,11 @@
 #include "utils.h"      // For toLower
 
 #include <iostream>     // For std::cout
+#include <array>
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <cstddef>
 // TODO: Consider defining a Result struct instead to return error messages (E.g.: std::optional<Result> and return std::nullopt)
 // instead of printing them to the console directly in the function.
 
@@ -164,6 +169,8 @@ bool writeMemoryWithProtection(HANDLE hProcess, uintptr_t address, const void* b
     }
 
     bool success = writeMemory(hProcess, address, buffer, size);
+    if (success)
+        success = FlushInstructionCache(hProcess, reinterpret_cast<const void*>(address), size) != FALSE;
 
     // Restore the original memory protection
     if (!VirtualProtectEx(hProcess, reinterpret_cast<void*>(address), size, oldProtect, &oldProtect)) {
@@ -194,4 +201,184 @@ bool writeMemoryWithProtectionDynamic(HANDLE hProcess, uintptr_t address, const 
     }
 
     return success;
+}
+
+namespace {
+constexpr std::array<uint8_t, 4> kStub = {0x48, 0x31, 0xC0, 0xC3};
+constexpr uint32_t kMagic = 0x53505031;
+constexpr uint32_t kVersion = 1;
+constexpr size_t kMaxLength = 7;
+
+struct HookRecord {
+    uint8_t stub[4];
+    uint32_t magic;
+    uint32_t version;
+    uint32_t length;
+    uint64_t target;
+    uint8_t original[kMaxLength];
+};
+static_assert(offsetof(HookRecord, stub) == 0, "Stub must be first");
+
+bool readExact(HANDLE process, uintptr_t address, void* data, SIZE_T size) {
+    SIZE_T count = 0;
+    return ReadProcessMemory(process, reinterpret_cast<const void*>(address),
+        data, size, &count) && count == size;
+}
+
+// GetProcAddress can resolve a forwarded export in another DLL. Calculate
+// the RVA from the module which actually contains the resolved address.
+bool resolveHook(HANDLE process, const HookSpec& spec, HookInfo& info) {
+    if (spec.length < 5 || spec.length > kMaxLength)
+        return false;
+    HMODULE requested = LoadLibraryW(spec.module);
+    if (!requested)
+        return false;
+
+    FARPROC proc = GetProcAddress(requested, spec.function);
+    HMODULE owner = nullptr;
+    wchar_t path[MAX_PATH] = {};
+    bool ok = proc && GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(proc), &owner);
+    DWORD length = ok ? GetModuleFileNameW(owner, path, MAX_PATH) : 0;
+    if (!length || length >= MAX_PATH) {
+        FreeLibrary(requested);
+        return false;
+    }
+
+    const wchar_t* name = wcsrchr(path, L'\\');
+    name = name ? name + 1 : path;
+    const uintptr_t base = getRemoteModuleBaseAddress(process, name);
+    if (!base) {
+        FreeLibrary(requested);
+        return false;
+    }
+
+    const uintptr_t rva = reinterpret_cast<uintptr_t>(proc) -
+        reinterpret_cast<uintptr_t>(owner);
+    info.address = base + rva;
+    info.original.resize(spec.length);
+    ok = readExact(GetCurrentProcess(), reinterpret_cast<uintptr_t>(proc),
+        info.original.data(), spec.length);
+    FreeLibrary(requested);
+    return ok;
+}
+
+bool jumpDestination(const std::vector<uint8_t>& bytes, uintptr_t address,
+                     uintptr_t& destination) {
+    if (bytes.size() < 5 || bytes[0] != 0xE9)
+        return false;
+    if (!std::all_of(bytes.begin() + 5, bytes.end(),
+                    [](uint8_t byte) { return byte == 0x90; }))
+        return false;
+    int32_t displacement = 0;
+    std::memcpy(&displacement, bytes.data() + 1, sizeof(displacement));
+    destination = static_cast<uintptr_t>(
+        static_cast<int64_t>(address) + 5 + displacement);
+    return true;
+}
+
+bool matchesCurrent(HANDLE process, const HookSpec& spec,
+                    const HookInfo& expected) {
+    const auto current = inspectHook(process, spec);
+    return current.state == expected.state &&
+        current.address == expected.address &&
+        current.destination == expected.destination &&
+        current.original == expected.original;
+}
+}
+
+HookInfo inspectHook(HANDLE process, const HookSpec& spec) {
+    HookInfo info;
+    if (!resolveHook(process, spec, info))
+        return info;
+
+    std::vector<uint8_t> bytes(spec.length);
+    if (!readExact(process, info.address, bytes.data(), bytes.size()))
+        return info;
+
+    if (bytes == info.original) {
+        info.state = HookState::Clean;
+        return info;
+    }
+
+    if (!jumpDestination(bytes, info.address, info.destination))
+        return info;
+
+    std::array<uint8_t, 4> stub{};
+    if (!readExact(process, info.destination, stub.data(), stub.size()) ||
+        stub != kStub)
+        return info;
+
+    HookRecord record{};
+    if (readExact(process, info.destination, &record, sizeof(record)) &&
+        record.magic == kMagic && record.version == kVersion &&
+        record.target == info.address && record.length == spec.length &&
+        std::equal(info.original.begin(), info.original.end(), record.original)) {
+        info.state = HookState::Patched;
+    } else {
+        // Older versions wrote the same stub but did not retain original bytes.
+        info.state = HookState::Legacy;
+    }
+    return info;
+}
+
+bool applyHook(HANDLE process, const HookSpec& spec, const HookInfo& info) {
+    if (info.state != HookState::Clean || !matchesCurrent(process, spec, info))
+        return false;
+
+    const uintptr_t allocation = allocateMemoryNearAddress(
+        process, info.address, 0x1000, PAGE_READWRITE);
+    if (!allocation)
+        return false;
+
+    HookRecord record{};
+    std::copy(kStub.begin(), kStub.end(), record.stub);
+    record.magic = kMagic;
+    record.version = kVersion;
+    record.target = info.address;
+    record.length = static_cast<uint32_t>(spec.length);
+    std::copy(info.original.begin(), info.original.end(), record.original);
+
+    std::vector<uint8_t> jump(spec.length, 0x90);
+    DWORD previous = 0;
+    if (!assembleJumpNearInstruction(jump.data(), info.address, allocation) ||
+        !writeMemory(process, allocation, &record, sizeof(record)) ||
+        !VirtualProtectEx(process, reinterpret_cast<void*>(allocation),
+            0x1000, PAGE_EXECUTE_READ, &previous) ||
+        !FlushInstructionCache(process, reinterpret_cast<void*>(allocation),
+            sizeof(record)) ||
+        !matchesCurrent(process, spec, info)) {
+        VirtualFreeEx(process, reinterpret_cast<void*>(allocation), 0, MEM_RELEASE);
+        return false;
+    }
+
+    // Do not free the allocation after an attempted entry-point write: the
+    // jump may have become visible even if restoring page permissions failed.
+    const bool written = writeMemoryWithProtection(process, info.address,
+        jump.data(), jump.size());
+    const auto result = inspectHook(process, spec);
+    return written && result.state == HookState::Patched &&
+        result.destination == allocation;
+}
+
+bool undoHook(HANDLE process, const HookSpec& spec, const HookInfo& info) {
+    if (info.state != HookState::Patched || !matchesCurrent(process, spec, info))
+        return false;
+
+    // A running thread might already be executing the stub. Leave the small
+    // allocation mapped until process exit instead of freeing live code.
+    const bool written = writeMemoryWithProtection(process, info.address,
+        info.original.data(), info.original.size());
+    return written && inspectHook(process, spec).state == HookState::Clean;
+}
+
+const char* hookStateName(HookState state) {
+    switch (state) {
+    case HookState::Clean: return "not patched";
+    case HookState::Patched: return "patched";
+    case HookState::Legacy: return "legacy patch";
+    default: return "unknown or incompatible";
+    }
 }

@@ -1,186 +1,241 @@
 #include "utils.h"
 #include "memory.h"
 
-#include <iostream>   // For std::cout
-#include <array>      // For std::array
+#include <iostream>
+#include <array>
+#include <algorithm>
+#include <memory>
+#include <string>
+#include <cwchar>
+#include <shlobj.h>
 
-// TODO: Use logging lib for nicer (error) messages in the console.
+#pragma comment(lib, "Shell32.lib")
+#pragma comment(lib, "Ole32.lib")
 
-int patchGetWindowDisplayAffinity(HANDLE hProcess) {
-    // TODO: Refactor logging
-    uintptr_t remoteUser32Base = getRemoteModuleBaseAddress(hProcess, L"USER32.dll");
-    if (!remoteUser32Base) {
-        std::cout << "Error: Could not get USER32.dll base address" << std::endl;
+namespace {
+constexpr wchar_t kStartupName[] = L"ShadowPlay_Patcher.autostart.exe";
+const std::array<HookSpec, 2> kHooks = {{
+    {L"USER32.dll", "GetWindowDisplayAffinity", 6},
+    {L"KERNEL32.dll", "Module32FirstW", 7}
+}};
+
+using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
+
+std::wstring executablePath() {
+    std::vector<wchar_t> buffer(32768);
+    DWORD count = GetModuleFileNameW(nullptr, buffer.data(),
+        static_cast<DWORD>(buffer.size()));
+    return count && count < buffer.size()
+        ? std::wstring(buffer.data(), count) : L"";
+}
+
+std::wstring startupPath() {
+    PWSTR folder = nullptr;
+    const HRESULT hr = SHGetKnownFolderPath(FOLDERID_Startup, 0, nullptr, &folder);
+    if (FAILED(hr))
+        return L"";
+    std::wstring result = std::wstring(folder) + L"\\" + kStartupName;
+    CoTaskMemFree(folder);
+    return result;
+}
+
+bool isAutostart() {
+    auto path = executablePath();
+    const auto pos = path.find_last_of(L"\\/");
+    const auto filename = path.substr(pos == std::wstring::npos ? 0 : pos + 1);
+    return _wcsicmp(filename.c_str(), kStartupName) == 0;
+}
+
+int installStartup(bool remove) {
+    const auto destination = startupPath();
+    if (destination.empty()) {
+        std::cerr << "Error: Could not locate the current user's Startup folder.\n";
         return 1;
     }
-    std::cout << "Info: Found USER32.dll base address: 0x" << std::hex << remoteUser32Base << std::endl;
-
-    uintptr_t remoteTargetAddress = getExportedFunctionAddress(hProcess, remoteUser32Base, L"USER32.dll", "GetWindowDisplayAffinity");
-    if (!remoteTargetAddress) {
-        std::cout << "Error: Could not get remote address of GetWindowDisplayAffinity" << std::endl;
+    if (remove) {
+        if (!DeleteFileW(destination.c_str())) {
+            const auto error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+                std::cerr << "Error: Could not remove startup executable: " << error << '\n';
+                return 1;
+            }
+        }
+        std::cout << "Startup entry removed. Running patches are unchanged.\n";
+        return 0;
+    }
+    const auto source = executablePath();
+    if (source.empty()) {
+        std::cerr << "Error: Could not locate this executable.\n";
         return 1;
     }
-    std::cout << "Info: Found address of GetWindowDisplayAffinity: 0x" << std::hex << remoteTargetAddress << std::endl;
-
-    // Allocate memory in the target process (near the target address)
-    uintptr_t allocatedMemory = allocateMemoryNearAddress(hProcess, remoteTargetAddress, 0x1000);
-    if (!allocatedMemory) {
-        std::cout << "Error: Could not allocate memory near target address" << std::endl;
+    if (_wcsicmp(source.c_str(), destination.c_str()) != 0 &&
+        !CopyFileW(source.c_str(), destination.c_str(), FALSE)) {
+        std::cerr << "Error: Could not copy startup executable: " << GetLastError() << '\n';
         return 1;
     }
-    std::cout << "Info: Allocated 1kb of memory at: 0x" << std::hex << allocatedMemory << std::endl;
-
-    // Place payload at new memory location
-    if (!writeMemoryWithProtectionDynamic(hProcess, allocatedMemory,
-        {
-            0x48, 0x31, 0xC0,   // xor rax, rax
-            0xC3                // ret
-        })
-    ) {
-        std::cout << "Error: Could not write payload to allocated memory region" << std::endl;
-    }
-    else {
-        std::cout << "Info: Payload written successfully to allocated memory region." << std::endl;
-    }
-
-    // Assemble the JMP instruction
-    std::array<uint8_t, 5> jmpInstructionBytes;
-    if (!assembleJumpNearInstruction(jmpInstructionBytes.data(), remoteTargetAddress, allocatedMemory)) {
-        std::cout << "Error: Allocated memory address is too far to assemble a jump near to" << std::endl;
-        return 1;
-    }
-    std::cout << "Info: Assembled jump instruction: " << bytesToHexString(jmpInstructionBytes.data(), jmpInstructionBytes.size()) << std::endl;
-
-
-    // Write the JMP instruction (plus 1 nop for the left over byte)
-    std::array<uint8_t, 6> buffer;
-    std::copy(jmpInstructionBytes.begin(), jmpInstructionBytes.end(), buffer.begin());
-    buffer[5] = 0x90; // NOP instruction
-
-    if (!writeMemoryWithProtection(hProcess, remoteTargetAddress, buffer.data(), buffer.size())) {
-        std::cout << "Error: Could not write jump instruction and NOP to target address" << std::endl;
-        return 1;
-    }
-    std::cout << "Info: Placed hook at USER32.GetWindowDisplayAffinity" << std::endl;
-
+    std::wcout << L"Startup executable: " << destination << L'\n';
     return 0;
 }
 
-int patchKernel32Module32FirstW(HANDLE hProcess) {
-    // TODO: Refactor logging again
-    uintptr_t moduleBaseAddress = getRemoteModuleBaseAddress(hProcess, L"KERNEL32.DLL");
-    if (!moduleBaseAddress) {
-        std::cout << "Error: Could not get KERNEL32.DLL base address" << std::endl;
-        return 1;
-    }
-    std::cout << "Info: Found KERNEL32.DLL base address: 0x" << std::hex << moduleBaseAddress << std::endl;
-
-    uintptr_t functionAddress = getExportedFunctionAddress(hProcess, moduleBaseAddress, L"KERNEL32.DLL", "Module32FirstW");
-    if (!functionAddress) {
-        std::cout << "Error: Could not get remote address of Module32FirstW" << std::endl;
-        return 1;
-    }
-    std::cout << "Info: Found address of Module32FirstW: 0x" << std::hex << functionAddress << std::endl;
-
-    // Allocate memory in the target process (near the target address)
-    uintptr_t allocatedMemory = allocateMemoryNearAddress(hProcess, functionAddress, 0x1000);
-    if (!allocatedMemory) {
-        std::cout << "Error: Could not allocate memory near target address" << std::endl;
-        return 1;
-    }
-    std::cout << "Info: Allocated 1kb of memory at: 0x" << std::hex << allocatedMemory << std::endl;
-
-    // Place payload at new memory location
-    if (!writeMemoryWithProtectionDynamic(hProcess, allocatedMemory,
-        {
-            0x48, 0x31, 0xC0,   // xor rax, rax
-            0xC3                // ret
-        })
-    ) {
-        std::cout << "Error: Could not write payload to allocated memory region" << std::endl;
-    }
-    else {
-        std::cout << "Info: Payload written successfully to allocated memory region." << std::endl;
-    }
-
-    // Assemble the JMP instruction
-    std::array<uint8_t, 5> jmpInstructionBytes;
-    if (!assembleJumpNearInstruction(jmpInstructionBytes.data(), functionAddress, allocatedMemory)) {
-        std::cout << "Error: Allocated memory address is too far to assemble a jump near to" << std::endl;
-        return 1;
-    }
-    std::cout << "Info: Assembled jump instruction: " << bytesToHexString(jmpInstructionBytes.data(), jmpInstructionBytes.size()) << std::endl;
-
-    // Write the JMP instruction (plus 2 nop's for the left over bytes)
-    std::array<uint8_t, 7> buffer;
-    std::copy(jmpInstructionBytes.begin(), jmpInstructionBytes.end(), buffer.begin());
-    buffer[5] = 0x90; // NOP instruction
-    buffer[6] = 0x90; // NOP instruction
-
-    if (!writeMemoryWithProtection(hProcess, functionAddress, buffer.data(), buffer.size())) {
-        std::cout << "Error: Could not write jump instruction and NOP to target address" << std::endl;
-        return 1;
-    }
-    std::cout << "Info: Placed hook at KERNEL32.Module32FirstW" << std::endl;
-
-    return 0;
+std::vector<DWORD> findTargets() {
+    auto ids = getProcessesByName(L"nvcontainer.exe");
+    ids.erase(std::remove_if(ids.begin(), ids.end(), [](DWORD id) {
+        return !isModuleLoaded(id, L"nvd3dumx.dll");
+    }), ids.end());
+    return ids;
 }
 
-int mainWrap() {
-    // Get the correct nvcontainer.exe process to patch
-    std::vector<DWORD> processIDs = getProcessesByName(L"nvcontainer.exe");
+void printHelp() {
+    std::cout <<
+        "ShadowPlay Patcher\n"
+        "  --apply                  Apply missing patches (default)\n"
+        "  --status                 Inspect patches without modifying memory\n"
+        "  --undo                   Restore patches made by this version\n"
+        "  --install-startup        Copy executable to current user's Startup folder\n"
+        "  --remove-startup         Remove the Startup copy\n"
+        "  --no-wait-for-keypress   Exit immediately\n"
+        "  --help                   Show usage\n";
+}
 
-    std::vector<DWORD> filteredProcessIDs;
-    for (DWORD processID : processIDs) {
-        if (isModuleLoaded(processID, L"nvd3dumx.dll")) {
-            filteredProcessIDs.push_back(processID);
+int runHooks(HookAction action, bool autostart) {
+#if !defined(_WIN64)
+    std::cerr << "Error: Build and run the x64 executable.\n";
+    return 1;
+#else
+    // Serialize patch operations across simultaneous invocations in this session.
+    Handle mutex(CreateMutexW(nullptr, FALSE, L"Local\\ShadowPlayPatcherLifecycle"), CloseHandle);
+    if (!mutex) {
+        std::cerr << "Error: Could not create operation mutex.\n";
+        return 1;
+    }
+    const auto lock = WaitForSingleObject(mutex.get(), 0);
+    if (lock != WAIT_OBJECT_0 && lock != WAIT_ABANDONED) {
+        std::cerr << "Error: Another patcher instance is active.\n";
+        return 1;
+    }
+    struct Unlock {
+        HANDLE handle;
+        ~Unlock() { ReleaseMutex(handle); }
+    } unlock{mutex.get()};
+
+    auto ids = findTargets();
+    // Explorer may launch Startup entries before NVIDIA is ready.
+    if (autostart && action == HookAction::Apply) {
+        for (unsigned attempt = 0; ids.empty() && attempt < 30; ++attempt) {
+            Sleep(2000);
+            ids = findTargets();
         }
     }
-    if (filteredProcessIDs.size() != 1) {
-        std::cout << "Error: Expected exactly one process with the module nvd3dumx.dll loaded, found " << filteredProcessIDs.size() << "." << std::endl;
+    if (ids.size() != 1) {
+        std::cerr << "Error: Expected one ShadowPlay process, found " << ids.size() << ".\n";
         return 1;
     }
-
-    DWORD nvcontainerProcessID = filteredProcessIDs[0];
-    std::cout << "Info: Correct process has been found. PID: " << nvcontainerProcessID << std::endl;
-
-    // Attach
-    HANDLE hProcess = OpenProcess(PROCESS_ALL_ACCESS, FALSE, nvcontainerProcessID);
-    if (!hProcess) {
-        std::cout << "Error: Could not open process" << std::endl;
+    const DWORD access = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ |
+        (action == HookAction::Status ? 0 : PROCESS_VM_OPERATION | PROCESS_VM_WRITE);
+    Handle process(OpenProcess(access, FALSE, ids.front()), CloseHandle);
+    if (!process) {
+        std::cerr << "Error: Could not open ShadowPlay: " << GetLastError() << '\n';
         return 1;
     }
+    std::cout << "ShadowPlay PID: " << ids.front() << '\n';
 
-    int errorCode = 0;
-
-    // Apply 2 patches
-    std::cout << std::endl;
-    errorCode = patchGetWindowDisplayAffinity(hProcess);
-    if (errorCode) {
-        std::cout << "Error: Something went wrong while applying the first patch. Exiting now." << std::endl;
-        CloseHandle(hProcess);
-        return errorCode;
+    std::array<HookInfo, kHooks.size()> states;
+    for (size_t i = 0; i < kHooks.size(); ++i) {
+        states[i] = inspectHook(process.get(), kHooks[i]);
+        std::cout << kHooks[i].function << ": " << hookStateName(states[i].state) << '\n';
+    }
+    if (action == HookAction::Status) {
+        return std::any_of(states.begin(), states.end(), [](const HookInfo& state) {
+            return state.state == HookState::Unknown;
+        }) ? 1 : 0;
     }
 
-    std::cout << std::endl;
-    errorCode = patchKernel32Module32FirstW(hProcess);
-    if (errorCode) {
-        std::cout << "Error: Something went wrong while applying the second patch. Exiting now." << std::endl;
-        CloseHandle(hProcess);
-        return errorCode;
+    // Preflight all hooks before modifying anything.
+    for (const auto& state : states) {
+        if (state.state == HookState::Unknown ||
+            (action == HookAction::Undo && state.state == HookState::Legacy)) {
+            std::cerr << "Error: Refusing to overwrite an unknown or non-reversible hook. "
+                         "Restart ShadowPlay before retrying.\n";
+            return 1;
+        }
     }
 
-    CloseHandle(hProcess);
+    std::vector<size_t> changed;
+    for (size_t i = 0; i < kHooks.size(); ++i) {
+        const auto& spec = kHooks[i];
+        const auto& info = states[i];
+        if (action == HookAction::Apply && info.state != HookState::Clean)
+            continue;
+        if (action == HookAction::Undo && info.state != HookState::Patched)
+            continue;
+        const bool ok = action == HookAction::Apply
+            ? applyHook(process.get(), spec, info)
+            : undoHook(process.get(), spec, info);
+        if (!ok) {
+            std::cerr << "Error: Operation failed for " << spec.function << ".\n";
+            // Roll back only hooks newly installed by this invocation.
+            if (action == HookAction::Apply) {
+                const auto failed = inspectHook(process.get(), spec);
+                if (failed.state == HookState::Patched &&
+                    !undoHook(process.get(), spec, failed)) {
+                    std::cerr << "Error: Could not roll back " << spec.function << '\n';
+                }
+                for (auto it = changed.rbegin(); it != changed.rend(); ++it) {
+                    const auto& previous = kHooks[*it];
+                    if (!undoHook(process.get(), previous, inspectHook(process.get(), previous)))
+                        std::cerr << "Error: Could not roll back " << previous.function << '\n';
+                }
+            }
+            std::cerr << "Run --status to inspect the result; restart ShadowPlay if needed.\n";
+            return 1;
+        }
+        changed.push_back(i);
+        std::cout << spec.function << (action == HookAction::Apply ? ": applied\n" : ": restored\n");
+    }
+    std::cout << "Done. " << changed.size() << " hook(s) changed.\n";
     return 0;
+#endif
+}
 }
 
 int main(int argc, char* argv[]) {
-    auto args = parseCommandLineArgs(argc, argv);
-    bool waitForKeyPress = args.find("--no-wait-for-keypress") == args.end();
-    
-    int errorCode = mainWrap();
-    
-    if (waitForKeyPress)
+    const auto args = parseCommandLineArgs(argc, argv);
+    auto has = [&](const char* flag) { return args.find(flag) != args.end(); };
+    const bool autostart = isAutostart();
+    const bool wait = !autostart && !has("--no-wait-for-keypress");
+    const std::array<const char*, 7> known = {
+        "--apply", "--status", "--undo", "--install-startup",
+        "--remove-startup", "--no-wait-for-keypress", "--help"
+    };
+    for (const auto& arg : args) {
+        if (std::none_of(known.begin(), known.end(), [&](const char* flag) {
+            return arg.first == flag;
+        })) {
+            std::cerr << "Error: Unknown argument: " << arg.first << '\n';
+            printHelp();
+            return 2;
+        }
+    }
+    if (has("--help")) {
+        printHelp();
+        return 0;
+    }
+
+    const int actions = int(has("--apply")) + int(has("--status")) +
+        int(has("--undo")) + int(has("--install-startup")) + int(has("--remove-startup"));
+    if (actions > 1) {
+        std::cerr << "Error: Choose one action.\n";
+        return 2;
+    }
+
+    int result = 0;
+    if (has("--install-startup") || has("--remove-startup"))
+        result = installStartup(has("--remove-startup"));
+    else
+        result = runHooks(has("--status") ? HookAction::Status :
+            has("--undo") ? HookAction::Undo : HookAction::Apply, autostart);
+
+    if (wait)
         pressAnyKeyToExit();
-    return errorCode;
+    return result;
 }
